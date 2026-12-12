@@ -190,6 +190,7 @@ test('switch progress, elapsed time, safe commit, completion and cancellation',a
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
  await page.screenshot({animations:'disabled',path:join(tmpdir(),'easy-switch-progress-minimum.png')});
  await page.emulateMedia({colorScheme:'dark'});
+ await expect(page.locator('html')).toHaveAttribute('data-theme','dark');
  await expect(page.locator('.operation-progress')).toHaveCSS('background-color',await themeColor(page));
  await page.getByRole('button',{name:'取消',exact:true}).focus();
  await page.keyboard.press('Shift+Tab');
