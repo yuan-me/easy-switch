@@ -122,24 +122,46 @@ fn read_models(path: &std::path::Path) -> Result<Vec<Value>> {
         .clone())
 }
 
+// Codex turns a missing default into an explicit "none" in model/list.
+fn set_reasoning_defaults(model: &mut Value) {
+    let default = model["default_reasoning_level"].as_str();
+    // Keep a listed default, otherwise prefer the first non-none preset in template order.
+    let preferred = model["supported_reasoning_levels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|preset| preset["effort"].as_str())
+        .min_by_key(|&level| (Some(level) != default, level == "none"));
+    if let Some(level) = preferred {
+        model["default_reasoning_level"] = json!(level);
+        return;
+    }
+
+    let presets = match default {
+        Some(level) if !matches!(level, "none" | "") => vec![level],
+        _ => vec!["low", "medium", "high", "xhigh", "max"],
+    };
+    let default = json!(presets[0]);
+    model["supported_reasoning_levels"] = presets
+        .into_iter()
+        .map(|level| json!({"effort": level, "description": level}))
+        .collect();
+    model["default_reasoning_level"] = default;
+}
+
 pub fn model_document(ids: &[String], templates: &[Value]) -> Value {
     let models: Vec<_> = ids.iter().enumerate().map(|(priority, id)| {
         let template = templates.iter().find(|m| m["slug"].as_str() == Some(id));
         let mut model = template.cloned().unwrap_or_else(|| json!({
             "slug": id, "display_name": id, "description": "供应商模型",
             "base_instructions": "You are a coding assistant. Use the available tools to help the user.",
-            "supported_reasoning_levels": [], "shell_type": "unified_exec",
+            "shell_type": "unified_exec",
             "support_verbosity": false, "default_verbosity": null,
             "apply_patch_tool_type": "freeform", "default_reasoning_summary": "none",
             "truncation_policy": {"mode": "tokens", "limit": 10000},
             "experimental_supported_tools": [], "input_modalities": ["text"]
         }));
-        // Codex exposes a missing default as "none", which Astra rejects.
-        if template.is_none() && id == "gpt-6.2-astra" {
-            model["default_reasoning_level"] = json!("low");
-            model["supported_reasoning_levels"] = ["low", "medium", "high", "xhigh", "max"]
-                .iter().map(|level| json!({"effort": level, "description": level})).collect();
-        }
+        set_reasoning_defaults(&mut model);
         model["visibility"] = json!("list");
         model["supported_in_api"] = json!(true);
         model["priority"] = json!(priority);
@@ -244,7 +266,16 @@ fn prepare_catalog(
         ensure!(!ids.is_empty(), "至少保留一个模型");
         let mut document = model_document(&ids, &templates);
         for model in document["models"].as_array_mut().unwrap() {
-            let supported = crate::native_fast::supports_model(p, providers, model["slug"].as_str().unwrap_or_default(), catalogs);
+            let slug = model["slug"].as_str().unwrap();
+            // A previous selection can leave "none" in config even after the catalog is fixed.
+            if doc.get("model").and_then(Item::as_str) == Some(slug)
+                && doc.get("model_reasoning_effort").and_then(Item::as_str) == Some("none")
+                && !model["supported_reasoning_levels"].as_array().unwrap()
+                    .iter().any(|preset| preset["effort"] == "none")
+            {
+                doc["model_reasoning_effort"] = value(model["default_reasoning_level"].as_str().unwrap());
+            }
+            let supported = crate::native_fast::supports_model(p, providers, slug, catalogs);
             crate::native_fast::model_tiers(model, supported);
         }
         payload = Some((

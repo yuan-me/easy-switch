@@ -58,21 +58,53 @@ fn known_metadata_is_preserved_and_unknown_models_do_not_inherit_capabilities() 
 }
 
 #[test]
-fn astra_without_a_template_has_a_supported_default() {
-    let ids = names(&["gpt-6.2-astra", "another-model"]);
-    let generated = catalog::model_document(&ids, &[]);
-    let astra = &generated["models"][0];
-    assert_eq!(astra["default_reasoning_level"], "low");
-    let levels: Vec<_> = astra["supported_reasoning_levels"].as_array().unwrap()
-        .iter().map(|preset| preset["effort"].as_str().unwrap()).collect();
-    assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
-    assert!(generated["models"][1].get("default_reasoning_level").is_none());
+fn missing_reasoning_metadata_has_the_same_fallback_for_any_model() {
+    let ids = names(&["gpt-6.2-astra", "gpt-6.3-astra", "vendor/future", "empty"]);
+    let empty = json!({"slug":"empty","default_reasoning_level":"none","supported_reasoning_levels":[]});
+    let generated = catalog::model_document(&ids, &[empty]);
+    for model in generated["models"].as_array().unwrap() {
+        assert_eq!(model["default_reasoning_level"], "low", "{}", model["slug"]);
+        let levels: Vec<_> = model["supported_reasoning_levels"].as_array().unwrap()
+            .iter().map(|preset| preset["effort"].as_str().unwrap()).collect();
+        assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
+    }
+}
 
-    let template = json!({"slug": "gpt-6.2-astra", "default_reasoning_level": "high",
-        "supported_reasoning_levels": [{"effort": "high", "description": "Provider preset"}]});
-    let imported = catalog::model_document(&ids, std::slice::from_ref(&template));
-    assert_eq!(imported["models"][0]["default_reasoning_level"], "high");
-    assert_eq!(imported["models"][0]["supported_reasoning_levels"], template["supported_reasoning_levels"]);
+#[test]
+fn templates_choose_a_supported_default_without_expanding_their_presets() {
+    for (default, expected) in [(json!("high"), "high"), (json!("none"), "medium"),
+                                (Value::Null, "medium"), (json!("low"), "medium")] {
+        let template = json!({"slug":"future","default_reasoning_level":default,
+            "supported_reasoning_levels":[{"effort":"medium","description":"custom"},{"effort":"high"}]});
+        let doc = catalog::model_document(&names(&["future"]), std::slice::from_ref(&template));
+        assert_eq!(doc["models"][0]["default_reasoning_level"], expected);
+        assert_eq!(doc["models"][0]["supported_reasoning_levels"], template["supported_reasoning_levels"]);
+    }
+    let doc = catalog::model_document(&names(&["preset"]), &[json!({"slug":"preset","default_reasoning_level":"high"})]);
+    assert_eq!(doc["models"][0]["default_reasoning_level"], "high");
+    assert_eq!(doc["models"][0]["supported_reasoning_levels"][0]["effort"], "high");
+}
+
+#[test]
+fn refresh_repairs_stale_none_only_for_the_selected_model() {
+    let (_temp, store, settings, _) = fixture();
+    let cfg = settings.codex_home.join("config.toml");
+    let cache = json!({"models":[
+        {"slug":"optional","default_reasoning_level":"none","supported_reasoning_levels":[{"effort":"none"},{"effort":"low"}]},
+        {"slug":"limited","supported_reasoning_levels":[{"effort":"high"}]}
+    ]});
+    fs::write(settings.codex_home.join("models_cache.json"), cache.to_string()).unwrap();
+    let mut catalogs = catalog::load(&store).unwrap();
+    catalogs.providers.entry("api".into()).or_default().refresh(names(&["default"]), 1).unwrap();
+    for (selected, old, expected) in [
+        ("unknown", "none", "low"), ("unknown", "xhigh", "xhigh"),
+        ("limited", "none", "high"), ("optional", "none", "none"),
+    ] {
+        fs::write(&cfg, format!("model_provider='api'\nmodel='{selected}'\nmodel_reasoning_effort='{old}'\n")).unwrap();
+        catalog::save(&store, catalogs.clone(), "api", None).unwrap();
+        let config = fs::read_to_string(&cfg).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(config["model_reasoning_effort"].as_str(), Some(expected));
+    }
 }
 
 fn fixture() -> (tempfile::TempDir, Store, Settings, Provider) {
@@ -277,7 +309,7 @@ fn generated_catalog_is_accepted_by_codex_model_list() {
     let executable = std::env::var_os("CODEX_TEST_EXECUTABLE").expect("set CODEX_TEST_EXECUTABLE");
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("models.json");
-    let mut document = catalog::model_document(&names(&["synthetic-model-one", "gpt-6.2-astra"]), &[]);
+    let mut document = catalog::model_document(&names(&["synthetic-model-one", "vendor/future"]), &[]);
     native_fast::model_tiers(&mut document["models"][0], true);
     fs::write(
         &path,
@@ -340,10 +372,10 @@ fn generated_catalog_is_accepted_by_codex_model_list() {
                     .ok_or_else(|| anyhow::anyhow!("missing model data: {line}"))?;
                 let ids: Vec<_> = list.iter().filter_map(|v| v["model"].as_str()).collect();
                 anyhow::ensure!(
-                    ids == ["synthetic-model-one", "gpt-6.2-astra"],
+                    ids == ["synthetic-model-one", "vendor/future"],
                     "unexpected models: {ids:?}"
                 );
-                anyhow::ensure!(list[1]["defaultReasoningEffort"] == "low", "Codex did not expose Astra's low default");
+                anyhow::ensure!(list.iter().all(|m| m["defaultReasoningEffort"] == "low"), "unexpected default effort");
                 anyhow::ensure!(list[0]["serviceTiers"].as_array().is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "priority")), "Codex did not expose priority metadata: {}", list[0]);
                 break;
             }
