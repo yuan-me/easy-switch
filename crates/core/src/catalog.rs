@@ -159,8 +159,12 @@ pub fn model_document(ids: &[String], templates: &[Value]) -> Value {
             "support_verbosity": false, "default_verbosity": null,
             "apply_patch_tool_type": "freeform", "default_reasoning_summary": "none",
             "truncation_policy": {"mode": "tokens", "limit": 10000},
-            "experimental_supported_tools": [], "input_modalities": ["text"]
+            "experimental_supported_tools": []
         }));
+        // Codex replaces attachments with an omission notice for text-only models.
+        if model["input_modalities"].as_array().is_none_or(Vec::is_empty) {
+            model["input_modalities"] = json!(["text", "image"]);
+        }
         set_reasoning_defaults(&mut model);
         model["visibility"] = json!("list");
         model["supported_in_api"] = json!(true);

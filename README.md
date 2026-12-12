@@ -4,15 +4,21 @@
 
 在 Windows 上切换 Codex 供应商，管理本地会话和 Token 用量。
 
-[下载 v1.4.3](https://github.com/yuan-me/easy-switch/releases/download/v1.4.3/Easy.Switch_1.4.3_x64-setup.exe) · [更新记录](CHANGELOG.md) · [使用 Fast](docs/NATIVE_FAST.md)
+[下载 v1.4.4](https://github.com/yuan-me/easy-switch/releases/download/v1.4.4/Easy.Switch_1.4.4_x64-setup.exe) · [更新记录](CHANGELOG.md) · [使用 Fast](docs/NATIVE_FAST.md)
 
 ## 安装
 
-1. 下载并运行 `Easy.Switch_1.4.3_x64-setup.exe`。安装到当前 Windows 用户，缺少 WebView2 时会联网下载。
+1. 下载并运行 `Easy.Switch_1.4.4_x64-setup.exe`。安装到当前 Windows 用户，缺少 WebView2 时会联网下载。
 2. 打开“设置”，确认 Codex 数据目录和桌面程序路径。
 3. 添加供应商，填写 API 地址、密钥和模型，然后点击“切换”。切换会正常退出并重新启动 Codex，请先完成正在生成的任务。
 
 支持 Windows x64，日常使用不需要 Rust 或 Node.js。`test-channel` 用于隔离测试，请使用正式发行版。
+
+## 1.4.4 更新
+
+修复 Codex 对新导入模型丢弃图片的问题。没有同名模板或模板未列出输入类型时，Easy Switch 默认允许发送文本和图片。模板明确只支持文本时，仍按模板处理。图片会发给当前供应商，能否识别取决于供应商和模型。
+
+升级后请刷新当前供应商的模型列表，重启 Codex 并重新附上图片。发送图片无需开启“兼容图片工具”。
 
 ## 1.4.3 更新
 

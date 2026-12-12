@@ -52,9 +52,45 @@ fn known_metadata_is_preserved_and_unknown_models_do_not_inherit_capabilities() 
     assert_eq!(result["models"][0]["base_instructions"], "keep");
     assert_eq!(result["models"][0]["unknown"]["keep"], true);
     assert_eq!(result["models"][0]["visibility"], "list");
-    assert_eq!(result["models"][1]["input_modalities"], json!(["text"]));
+    assert_eq!(result["models"][0]["input_modalities"], json!(["text", "image"]));
+    assert_eq!(result["models"][1]["input_modalities"], json!(["text", "image"]));
     assert!(result["models"][1].get("context_window").is_none());
     assert!(result["models"][1].get("tool_mode").is_none());
+}
+
+#[test]
+fn input_defaults_apply_only_when_the_template_has_no_modalities() {
+    let ids = names(&["text-only", "missing", "null", "empty", "vendor/future"]);
+    let templates = [
+        json!({"slug":"text-only","input_modalities":["text"]}),
+        json!({"slug":"missing"}),
+        json!({"slug":"null","input_modalities":null}),
+        json!({"slug":"empty","input_modalities":[]}),
+    ];
+    let doc = catalog::model_document(&ids, &templates);
+    assert_eq!(doc["models"][0]["input_modalities"], json!(["text"]));
+    for model in &doc["models"].as_array().unwrap()[1..] {
+        assert_eq!(model["input_modalities"], json!(["text", "image"]), "{}", model["slug"]);
+    }
+}
+
+#[test]
+fn refresh_replaces_old_generated_text_only_entries_but_respects_the_cache() {
+    let (_temp, store, settings, _) = fixture();
+    let path = settings.codex_home.join("easy-switch-models.json");
+    let old = json!({"models":[{"slug":"default","input_modalities":["text"]}]});
+    fs::write(&path, old.to_string()).unwrap();
+    let cache = json!({"models":[{"slug":"limited","input_modalities":["text"]}]});
+    fs::write(settings.codex_home.join("models_cache.json"), cache.to_string()).unwrap();
+    fs::write(settings.codex_home.join("config.toml"),
+        "model_provider='api'\nmodel='default'\nmodel_catalog_json='easy-switch-models.json'\n").unwrap();
+    let mut catalogs = catalog::load(&store).unwrap();
+    catalogs.providers.entry("api".into()).or_default()
+        .refresh(names(&["default", "limited"]), 1).unwrap();
+    catalog::save(&store, catalogs, "api", None).unwrap();
+    let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(doc["models"][0]["input_modalities"], json!(["text", "image"]));
+    assert_eq!(doc["models"][1]["input_modalities"], json!(["text"]));
 }
 
 #[test]
@@ -376,6 +412,10 @@ fn generated_catalog_is_accepted_by_codex_model_list() {
                     "unexpected models: {ids:?}"
                 );
                 anyhow::ensure!(list.iter().all(|m| m["defaultReasoningEffort"] == "low"), "unexpected default effort");
+                anyhow::ensure!(
+                    list.iter().all(|m| m["inputModalities"] == json!(["text", "image"])),
+                    "Codex did not expose image input"
+                );
                 anyhow::ensure!(list[0]["serviceTiers"].as_array().is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "priority")), "Codex did not expose priority metadata: {}", list[0]);
                 break;
             }
