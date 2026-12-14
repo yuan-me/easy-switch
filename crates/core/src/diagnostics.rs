@@ -22,7 +22,7 @@ async fn body(mut response: reqwest::Response, ct: &CancellationToken) -> Result
         data.extend_from_slice(&chunk);
     }
 }
-pub async fn models(p: &Provider, ct: &CancellationToken) -> Result<Vec<String>> {
+pub async fn models(p: &Provider, ct: &CancellationToken) -> Result<capabilities::Discovery> {
     validate_url(&p.base_url)?;
     let key = crypto::unprotect(p.protected_key.as_deref().context("API Key 未配置")?)?;
     let mut req = runtime::client()?
@@ -39,16 +39,7 @@ pub async fn models(p: &Provider, ct: &CancellationToken) -> Result<Vec<String>>
         response.status().as_u16()
     );
     let body = body(response, ct).await?;
-    let v: Value = serde_json::from_slice(&body)?;
-    let mut names = v["data"]
-        .as_array()
-        .context("返回格式不是模型列表")?
-        .iter()
-        .filter_map(|m| m["id"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    Ok(names)
+    capabilities::discover(&body, 256)
 }
 pub async fn doctor(
     p: &Provider,
@@ -106,7 +97,7 @@ pub async fn doctor(
         return Ok(rows);
     }
     match models(p, ct).await {
-        Ok(names) => rows.push(row(
+        Ok(capabilities::Discovery { available: names, .. }) => rows.push(row(
             "模型列表",
             if names.contains(&p.model) {
                 "passed"

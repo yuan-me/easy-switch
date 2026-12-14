@@ -31,6 +31,18 @@ module.exports = async function () {
     assert.equal(result.ok,false);
     assert.equal(result.modules.length,0,'缺少判断或模块不明确时不能部分应用');
   }
+  // A provider-aware queue can pause before it reads the submission options.
+  const latestQueue=queue.replace('})},async writeServiceTier','},e.getThreadModelProvider(x))},async writeServiceTier')
+    .replace('let o=m.submissionOptions','if(isPaused(m.context))return{status:"paused",reason:"interactive-preparation-required"};let o=m.submissionOptions');
+  const wrapped='export const modules={req(e,t,n){var x=n("deps");n.d(t,{},{q:'+request.slice(request.indexOf('async function'),-1)+'})}};';
+  const modern=await run([ui,wrapped,latestQueue,wrapped.replace('req(e,t,n)','req:(function(e,t,n)').replace('})}};', '})})};')]);
+  assert.equal(modern.result.ok,true,JSON.stringify(modern.result.diagnostics));
+  assert.equal(modern.result.diagnostics.matches['request-access'],2);
+  for(const [other,broken] of [[wrapped.replace('req(e,t,n)','other(e,t,n)'),latestQueue],[request,latestQueue],[wrapped,latestQueue.replace('getThreadModelProvider','unknownProvider')]]) {
+    const check=await run([ui,wrapped,broken,other]);
+    assert.equal(check.result.ok,false);
+    assert.equal(check.result.modules.length,0);
+  }
   // 执行改写后的两条队列路径，验证 API 身份、远端和 Copilot 的行为。
   const patched=result.modules.find(m=>m.url===urls[2]).patchedSource.replaceAll('export ','');
   const context=vm.createContext({window,read:fn=>fn()});

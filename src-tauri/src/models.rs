@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Selection {
     pub available: Vec<String>,
     pub excluded: Vec<String>,
+    #[serde(default)]
+    pub capabilities: core::capabilities::CapabilityMap,
 }
 
 fn emit(app: &tauri::AppHandle) {
@@ -54,7 +56,9 @@ pub async fn refresh_provider_models(
             let result = (|| {
                 let mut catalogs = catalog::load(&store)?;
                 let models = catalogs.providers.entry(id.clone()).or_default();
-                models.refresh(response?, catalog::now())?;
+                let listing = response?;
+                models.refresh(listing.available, catalog::now())?;
+                models.capabilities = listing.capabilities;
                 let result = models.clone();
                 catalog::save(&store, catalogs, &id, None)?;
                 Ok(result)

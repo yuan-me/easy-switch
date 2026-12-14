@@ -26,8 +26,9 @@ pub fn supports_model(p: &Provider, all: &[Provider], model: &str, catalogs: &cr
             });
     }
     matches!(p.mode, AuthMode::Api | AuthMode::Mixed)
-        && p.protocol == Protocol::Responses
-        && catalogs.providers.get(&p.id).map_or(model == p.model, |list| list.selected(&p.model).iter().any(|id| id == model))
+        && (model == p.model || catalogs.providers.get(&p.id).is_some_and(|list| {
+            list.available.iter().any(|id| id == model) && !list.excluded.iter().any(|id| id == model)
+        }))
 }
 
 pub fn model_tiers(model: &mut Value, supported: bool) {
@@ -175,7 +176,7 @@ fn checked_modules(value: &Value) -> Result<&Vec<Value>> {
     );
     let modules = value["modules"].as_array().context("Fast 补丁缺少模块")?;
     ensure!(
-        !modules.is_empty() && modules.len() <= 16,
+        !modules.is_empty(),
         "Fast 补丁模块数量无效"
     );
     let mut total = 0;

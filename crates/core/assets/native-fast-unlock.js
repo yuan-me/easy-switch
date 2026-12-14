@@ -1,5 +1,5 @@
 // Derived from CodexPlusPlus; GNU AGPL-3.0. See third-party/README.md.
-// Easy Switch adaptations: local API scope and Codex Rspack modules (2026-11-06).
+// Easy Switch adaptations: local API scope and Codex Rspack modules (2026-12-14).
 (() => {
   const root = typeof window === "object" ? window : {};
   const id = "[A-Za-z_$][\\w$]*";
@@ -215,8 +215,15 @@
     },
     {
       kind: gates[1].kind,
+      repeatedModule: true,
+      // Rspack emits both method and property forms of the same module.
+      resolve: (_, source, index) => {
+        const head = source.slice(Math.max(0, index - 400), index);
+        const module = /([\w$]+)(?::\(function)?\(\w+,\w+,\w+\)\{var [^{}]{1,300}\{\},\{\w+:$/.exec(head)?.[1];
+        return { module };
+      },
       pattern: [
-        `async function\\((?<scope>${id}),(?<host>${id})\\)\\{let (?<auth>${id})=await \\(0,${id}\\.${id}\\)\\(\\k<scope>,\\k<host>\\);`,
+        `async function(?: ${id})?\\((?<scope>${id}),(?<host>${id})\\)\\{let (?<auth>${id})=await \\(0,${id}\\.${id}\\)\\(\\k<scope>,\\k<host>\\);`,
         `if\\((?<gate>"chatgpt"!==\\k<auth>&&"personalAccessToken"!==\\k<auth>(?:&&"[A-Za-z]\\w*"!==\\k<auth>)*)\\)return null;`,
         `let (?<requirements>${id})=await \\(0,${id}\\.${id}\\)\\(\\k<scope>,\\k<host>,\\{priority:"critical"\\}\\);`,
         `return \\k<scope>\\.query\\.setData\\(${id}\\.${id},\\{authMethod:\\k<auth>,hostId:\\k<host>\\},\\k<requirements>\\)`,
@@ -229,7 +236,7 @@
       pattern: [
         `async\\(\\)=>\\{if\\("local"===(?<manager>${id})\\.getHostId\\(\\)&&await (?<runtime>${id})\\.isUsingCopilotInference\\(\\)\\)return!1;`,
         `let (?<result>${id})=await \\k<manager>\\.getAccount\\(\\{priority:"critical"\\}\\);`,
-        `return (?<gate>\\k<result>\\.account\\?\\.type==="chatgpt"(?:\\|\\|\\k<result>\\.account\\?\\.type==="[A-Za-z]\\w*")*)\\}\\)\\},async writeServiceTier\\(`,
+        `return (?<gate>\\k<result>\\.account\\?\\.type==="chatgpt"(?:\\|\\|\\k<result>\\.account\\?\\.type==="[A-Za-z]\\w*")*)\\}(?:,\\k<manager>\\.getThreadModelProvider\\(${id}\\))?\\)\\},async writeServiceTier\\(`,
       ].join(""),
       distinct: ["manager", "runtime", "result"],
       replacement: gates[2].core.replacement,
@@ -238,6 +245,7 @@
       kind: gates[3].kind,
       pattern: [
         `prepare:function\\((?<manager>${id}),\\{settings:${id},storage:(?<storage>${id}),filesystem:${id},runtime:(?<runtime>${id})\\},${id},${id},${id}\\)\\{return async\\(${id},${id}\\)=>\\{`,
+        `(?:if\\([^;{}]{1,200}\\)return\\{status:"paused",reason:"[a-z-]+"\\};)?`,
         `let (?<options>${id})=${id}\\.submissionOptions[^]{0,300}?(?<host>${id})=\\k<options>\\?\\.executionHostId\\?\\?\\k<manager>\\.getHostId\\(\\);[^]{0,2400}?`,
         `\\(async\\(\\)=>\\{if\\(null==\\k<options>\\)return [^;]{0,200};if\\(null==\\k<options>\\.serviceTier\\)return null;`,
         `let\\{account:(?<account>${id})\\}=await \\k<manager>\\.getAccount\\(\\{priority:"critical"\\}\\);`,
@@ -292,7 +300,7 @@
       diagnostics.matches[definition.kind] = matches.length;
       diagnostics.strategies[definition.kind] = strategy;
       // Rspack 会在多个块中重复同一模块；只允许同一模块 ID 的完整副本。
-      if (matches.length !== 1 && !(definition.repeatedModule && matches.length > 1
+      if (matches.length !== 1 && !(definition.repeatedModule && matches.length > 1 && matches[0].groups.module
         && matches.every(item => item.groups.module === matches[0].groups.module))) {
         ambiguous ||= matches.length > 1;
         continue;

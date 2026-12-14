@@ -25,7 +25,7 @@ async function desktop(page:Page){
     if(command==='plugin:window|is_maximized')return false;
     if(command==='save_settings'){Object.assign(settings,args.settings);return}
     if(command==='reveal_provider_key'){if(w.failKey)throw new Error('synthetic credential failure');return 'synthetic-saved-key'}
-    if(command==='fetch_models'){if(w.failModels)throw new Error('模型列表 HTTP 503');return ['gpt-6-sol','gpt-6.1-sol','excluded-model','fresh-model']}
+    if(command==='fetch_models'){if(w.failModels)throw new Error('模型列表 HTTP 503');return {available:['gpt-6-sol','gpt-6.1-sol','excluded-model','fresh-model'],capabilities:{'fresh-model':{levels:['high']}}}}
     if(command==='refresh_provider_models'){if(w.failModels)throw new Error('模型列表 HTTP 503');return structuredClone(lists.api)}
     if(command==='acknowledge_models'){lists.api.added=[];lists.api.removed=[];return}
     if(command==='save_provider'){if(w.failSave)throw new Error('模拟保存失败');Object.assign(provider,args.provider);if(args.modelSelection){lists.api.available=args.modelSelection.available;lists.api.excluded=args.modelSelection.excluded}return}
@@ -80,7 +80,21 @@ test('editor fetch exposes selectable models and submits choices with provider',
  await expect(dialog).not.toBeVisible();
  const saved=await page.evaluate(()=>(window as any).modelCalls.find((c:any)=>c.command==='save_provider').args);
  expect(saved.modelSelection.available).toContain('fresh-model');
+ expect(saved.modelSelection.capabilities['fresh-model'].levels).toEqual(['high']);
  expect(saved.modelSelection.excluded).toEqual(['fresh-model']);
+});
+
+test('changing the API address drops declarations from the previous endpoint',async({page})=>{
+ await desktop(page);await page.getByRole('button',{name:'编辑',exact:true}).click();
+ const dialog=page.getByRole('dialog');
+ await dialog.getByRole('button',{name:'获取模型列表'}).click();
+ await expect(dialog.getByLabel('加入 fresh-model')).toBeChecked();
+ await dialog.getByLabel('API 地址').fill('https://another.example/v1');
+ await dialog.getByLabel('API Key',{exact:true}).fill('new-key');
+ await dialog.getByRole('button',{name:'保存配置'}).click();
+ await expect(dialog).not.toBeVisible();
+ const saved=await page.evaluate(()=>(window as any).modelCalls.find((c:any)=>c.command==='save_provider').args);
+ expect(saved.modelSelection.capabilities).toBeUndefined();
 });
 
 test('failed refresh keeps previous choices and displays an error',async({page})=>{

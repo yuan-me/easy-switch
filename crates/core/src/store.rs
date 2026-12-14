@@ -7,6 +7,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
+impl Provider {
+    // Fetching the model list and saving a provider must use the same credentials.
+    pub fn apply_credentials(&mut self, old: Option<&Self>, key: Option<&str>) -> Result<()> {
+        let saved = old.filter(|p| p.base_url.trim_end_matches('/') == self.base_url.trim_end_matches('/'));
+        let changed = old.is_some() && saved.is_none();
+        self.protected_key = match key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key) => Some(crypto::protect(key)?),
+            None => {
+                ensure!(!changed || !matches!(self.mode, AuthMode::Api | AuthMode::Mixed),
+                    "API 地址已更改，请重新填写 API Key");
+                saved.and_then(|p| p.protected_key.clone())
+            }
+        };
+        for (name, value) in &mut self.headers {
+            if value.is_empty() {
+                ensure!(!changed, "API 地址已更改，请重新填写或移除空白自定义请求头");
+                if let Some(v) = saved.and_then(|p| p.headers.get(name)) {
+                    *value = v.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -195,18 +220,7 @@ impl Store {
         let mut all = self.providers()?;
         let old = all.iter().find(|x| x.id == p.id);
         p.native_fast_unlock = Some(p.native_fast_unlock.or_else(|| old.and_then(|p| p.native_fast_unlock)).unwrap_or(false));
-        for (name, value) in &mut p.headers {
-            if value.is_empty() {
-                if let Some(v) = old.and_then(|p| p.headers.get(name)) {
-                    *value = v.clone();
-                }
-            }
-        }
-        p.protected_key = if let Some(k) = key.filter(|s| !s.trim().is_empty()) {
-            Some(crypto::protect(k.trim())?)
-        } else {
-            old.and_then(|p| p.protected_key.clone())
-        };
+        p.apply_credentials(old, key.as_deref())?;
         p.validate(&all)?;
         if let Some(i) = all.iter().position(|x| x.id == p.id) {
             all[i] = p;

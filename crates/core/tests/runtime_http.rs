@@ -57,7 +57,7 @@ async fn model_discovery_bounds_streams_and_cancels_after_headers() {
     };
     let ct = CancellationToken::new();
     assert_eq!(
-        diagnostics::models(&provider("ok"), &ct).await.unwrap(),
+        diagnostics::models(&provider("ok"), &ct).await.unwrap().available,
         vec!["a", "b"]
     );
     assert!(

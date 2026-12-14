@@ -87,6 +87,24 @@ fn header_credentials_encrypted_and_blank_preserves_saved_value() {
     );
 }
 #[test]
+fn changing_provider_address_does_not_reuse_credentials() {
+    let mut old = provider();
+    old.headers.insert("x-api-key".into(), "old".into());
+    let mut edited = old.clone();
+    edited.base_url.push('/');
+    edited.headers.get_mut("x-api-key").unwrap().clear();
+    edited.apply_credentials(Some(&old), None).unwrap();
+    assert_eq!(edited.headers["x-api-key"], "old");
+    edited.base_url = "https://another.example/v1".into();
+    edited.headers.get_mut("x-api-key").unwrap().clear();
+    assert!(edited.apply_credentials(Some(&old), None).is_err());
+    assert!(edited.apply_credentials(Some(&old), Some("new")).is_err());
+    edited.headers.clear();
+    edited.apply_credentials(Some(&old), Some("new")).unwrap();
+    assert_eq!(crypto::unprotect(edited.protected_key.as_ref().unwrap()).unwrap(), "new");
+}
+
+#[test]
 fn image_compat_keeps_existing_headers_and_can_be_disabled() {
     let mut p = provider();
     p.image_compatibility = true;

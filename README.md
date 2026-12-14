@@ -4,15 +4,23 @@
 
 在 Windows 上切换 Codex 供应商，管理本地会话和 Token 用量。
 
-[下载 v1.4.4](https://github.com/yuan-me/easy-switch/releases/download/v1.4.4/Easy.Switch_1.4.4_x64-setup.exe) · [更新记录](CHANGELOG.md) · [使用 Fast](docs/NATIVE_FAST.md)
+[下载 v1.5.0](https://github.com/yuan-me/easy-switch/releases/download/v1.5.0/Easy.Switch_1.5.0_x64-setup.exe) · [更新记录](CHANGELOG.md) · [使用 Fast](docs/NATIVE_FAST.md)
 
 ## 安装
 
-1. 下载并运行 `Easy.Switch_1.4.4_x64-setup.exe`。安装到当前 Windows 用户，缺少 WebView2 时会联网下载。
+1. 下载并运行 `Easy.Switch_1.5.0_x64-setup.exe`。安装到当前 Windows 用户，缺少 WebView2 时会联网下载。
 2. 打开“设置”，确认 Codex 数据目录和桌面程序路径。
 3. 添加供应商，填写 API 地址、密钥和模型，然后点击“切换”。切换会正常退出并重新启动 Codex，请先完成正在生成的任务。
 
 支持 Windows x64，日常使用不需要 Rust 或 Node.js。`test-channel` 用于隔离测试，请使用正式发行版。
+
+## 1.5.0 更新
+
+- 按模型读取供应商声明的图片输入能力、可选推理档位和默认值。缺少的字段从本机同名模型补齐。当前档位已不受支持时，切换或刷新会改用有效默认值。
+- 修复 Codex 新版将同一个 Fast 请求模块打包多次、调整排队逻辑后无法识别的问题。发现互相冲突的模块时仍停止改写。
+- 获取列表和保存配置遵循相同规则。更换 API 地址后，请重新填写密钥和自定义请求头。大列表刷新时减少了重复查找。
+
+升级后请获取并保存当前供应商的模型列表，再重启 Codex。供应商只返回模型名且没有同名模板时，默认允许发送文字和图片，推理强度默认用 `low`。图片会发给所选供应商，能否识别取决于实际模型。
 
 ## 1.4.4 更新
 

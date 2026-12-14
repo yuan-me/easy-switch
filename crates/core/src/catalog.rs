@@ -1,8 +1,9 @@
 use crate::{AuthMode, Provider, Result, Settings, Store, journal::Journal, sessions};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use serde_json::Value;
+use crate::capabilities::{CapabilityMap, resolve_catalog};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::PathBuf};
 use toml_edit::{DocumentMut, Item, value};
 
 const STATE: &str = "model-catalogs.json";
@@ -20,6 +21,8 @@ pub fn refresh_due(last: Option<i64>, now: i64) -> bool {
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelList {
     pub available: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub capabilities: CapabilityMap,
     pub excluded: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
@@ -55,18 +58,19 @@ impl ModelList {
         ensure!(!names.is_empty(), "供应商返回空模型列表，已保留原列表");
         names.sort();
         names.dedup();
-        self.added.retain(|id| names.contains(id));
-        self.removed.retain(|id| !names.contains(id));
+        let previous: BTreeSet<_> = self.available.iter().collect();
+        self.added.retain(|id| names.binary_search(id).is_ok());
+        self.removed.retain(|id| names.binary_search(id).is_err());
         self.added.extend(
             names
                 .iter()
-                .filter(|id| !self.available.contains(id))
+                .filter(|id| !previous.contains(id))
                 .cloned(),
         );
         self.removed.extend(
             self.available
                 .iter()
-                .filter(|id| !names.contains(id))
+                .filter(|id| names.binary_search(id).is_err())
                 .cloned(),
         );
         self.added.sort();
@@ -92,10 +96,11 @@ impl ModelList {
     }
 
     pub fn selected(&self, default_model: &str) -> Vec<String> {
+        let excluded: BTreeSet<_> = self.excluded.iter().collect();
         let mut selected: Vec<_> = self
             .available
             .iter()
-            .filter(|id| !self.excluded.contains(id))
+            .filter(|id| !excluded.contains(id))
             .cloned()
             .collect();
         if !default_model.is_empty() && !selected.iter().any(|id| id == default_model) {
@@ -122,56 +127,8 @@ fn read_models(path: &std::path::Path) -> Result<Vec<Value>> {
         .clone())
 }
 
-// Codex turns a missing default into an explicit "none" in model/list.
-fn set_reasoning_defaults(model: &mut Value) {
-    let default = model["default_reasoning_level"].as_str();
-    // Keep a listed default, otherwise prefer the first non-none preset in template order.
-    let preferred = model["supported_reasoning_levels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|preset| preset["effort"].as_str())
-        .min_by_key(|&level| (Some(level) != default, level == "none"));
-    if let Some(level) = preferred {
-        model["default_reasoning_level"] = json!(level);
-        return;
-    }
-
-    let presets = match default {
-        Some(level) if !matches!(level, "none" | "") => vec![level],
-        _ => vec!["low", "medium", "high", "xhigh", "max"],
-    };
-    let default = json!(presets[0]);
-    model["supported_reasoning_levels"] = presets
-        .into_iter()
-        .map(|level| json!({"effort": level, "description": level}))
-        .collect();
-    model["default_reasoning_level"] = default;
-}
-
 pub fn model_document(ids: &[String], templates: &[Value]) -> Value {
-    let models: Vec<_> = ids.iter().enumerate().map(|(priority, id)| {
-        let template = templates.iter().find(|m| m["slug"].as_str() == Some(id));
-        let mut model = template.cloned().unwrap_or_else(|| json!({
-            "slug": id, "display_name": id, "description": "供应商模型",
-            "base_instructions": "You are a coding assistant. Use the available tools to help the user.",
-            "shell_type": "unified_exec",
-            "support_verbosity": false, "default_verbosity": null,
-            "apply_patch_tool_type": "freeform", "default_reasoning_summary": "none",
-            "truncation_policy": {"mode": "tokens", "limit": 10000},
-            "experimental_supported_tools": []
-        }));
-        // Codex replaces attachments with an omission notice for text-only models.
-        if model["input_modalities"].as_array().is_none_or(Vec::is_empty) {
-            model["input_modalities"] = json!(["text", "image"]);
-        }
-        set_reasoning_defaults(&mut model);
-        model["visibility"] = json!("list");
-        model["supported_in_api"] = json!(true);
-        model["priority"] = json!(priority);
-        model
-    }).collect();
-    json!({"models": models})
+    resolve_catalog(ids, templates, &CapabilityMap::new(), &mut DocumentMut::new())
 }
 
 // Called inside the same journal as provider switching; official mode restores the prior catalog.
@@ -255,6 +212,8 @@ fn prepare_catalog(
         }
         templates.extend(read_models(&settings.codex_home.join("models_cache.json"))?);
         let mut ids = state.selected(&p.model);
+        let fast = crate::native_fast::supports_model(p, providers, &p.model, catalogs);
+        let mut extra_model = None;
         // A model picked directly in Codex may differ from the provider's saved default.
         if let Some(current_model) = doc
             .get("model")
@@ -262,24 +221,18 @@ fn prepare_catalog(
             .filter(|s| !s.is_empty())
         {
             if !ids.iter().any(|id| id == current_model) {
+                extra_model = Some(current_model.to_owned());
                 ids.push(current_model.to_owned());
                 ids.sort();
             }
         }
         validate_ids(&ids)?;
         ensure!(!ids.is_empty(), "至少保留一个模型");
-        let mut document = model_document(&ids, &templates);
+        let mut document = resolve_catalog(&ids, &templates, &state.capabilities, &mut doc);
         for model in document["models"].as_array_mut().unwrap() {
             let slug = model["slug"].as_str().unwrap();
-            // A previous selection can leave "none" in config even after the catalog is fixed.
-            if doc.get("model").and_then(Item::as_str) == Some(slug)
-                && doc.get("model_reasoning_effort").and_then(Item::as_str) == Some("none")
-                && !model["supported_reasoning_levels"].as_array().unwrap()
-                    .iter().any(|preset| preset["effort"] == "none")
-            {
-                doc["model_reasoning_effort"] = value(model["default_reasoning_level"].as_str().unwrap());
-            }
-            let supported = crate::native_fast::supports_model(p, providers, slug, catalogs);
+            let supported = fast && extra_model.as_deref() != Some(slug)
+                && (p.mode != AuthMode::Aggregate || slug == p.model);
             crate::native_fast::model_tiers(model, supported);
         }
         payload = Some((

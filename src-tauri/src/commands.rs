@@ -146,6 +146,7 @@ pub fn save_provider(state: State<AppState>, provider: Provider, key: Option<Str
             let list = catalogs.providers.entry(provider.id.clone()).or_default();
             list.refresh(selection.available.clone(), core::catalog::now())?;
             list.select(selection.excluded.clone(), &provider.model)?;
+            list.capabilities = selection.capabilities.clone();
         }
         let id = provider.id.clone();
         let default_model = provider.model.clone();
@@ -352,24 +353,11 @@ pub async fn fetch_models(
     state: State<'_, AppState>,
     mut provider: Provider,
     key: Option<String>,
-) -> Reply<Vec<String>> {
+) -> Reply<core::capabilities::Discovery> {
     let (_guard, ct) = state.begin().map_err(err)?;
     let all = state.store.providers().map_err(err)?;
     let old = all.iter().find(|p| p.id == provider.id);
-    if let Some(old) = old {
-        for (name, value) in &mut provider.headers {
-            if value.is_empty() {
-                if let Some(v) = old.headers.get(name) {
-                    *value = v.clone();
-                }
-            }
-        }
-    }
-    provider.protected_key = if let Some(k) = key.filter(|s| !s.is_empty()) {
-        Some(core::crypto::protect(&k).map_err(err)?)
-    } else {
-        old.and_then(|p| p.protected_key.clone())
-    };
+    provider.apply_credentials(old, key.as_deref()).map_err(err)?;
     core::diagnostics::models(&provider, &ct).await.map_err(err)
 }
 #[tauri::command]
