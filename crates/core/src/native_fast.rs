@@ -116,13 +116,87 @@ fn socket_url(url: &str, port: u16) -> bool {
     })
 }
 
+struct Registration {
+    url: String,
+    body: String,
+}
+
+impl Registration {
+    // 仅允许当前应用根目录下的 Rspack 静态注册脚本。禁止通配符、异步块和外部 URL。
+    fn new(modules: &[Value]) -> Result<Self> {
+        let [module] = modules else { anyhow::bail!("Fast 注册脚本必须唯一") };
+        let url = module["url"].as_str().context("Fast 注册地址缺失")?;
+        let (id, hash) = url.strip_prefix("app://-/assets/")
+            .and_then(|s| s.strip_suffix(".js"))
+            .and_then(|s| s.split_once('.'))
+            .context("Fast 注册地址无效")?;
+        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+            && !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()), "Fast 注册地址无效");
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        Ok(Self {
+            url: url.to_owned(),
+            body: STANDARD.encode(module["patchedSource"].as_str().context("缺少 Fast 注册脚本")?),
+        })
+    }
+
+    fn reply(&self, params: &Value) -> Value {
+        let headers = params["responseHeaders"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let javascript = headers.iter().any(|h| {
+            h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("content-type"))
+                && h["value"].as_str().is_some_and(|v| matches!(
+                    v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+                    "text/javascript" | "application/javascript" | "text/ecmascript"
+                        | "application/ecmascript" | "application/x-javascript"
+                ))
+        });
+        let request = &params["requestId"];
+        if params["request"]["url"] != self.url || params["request"]["method"] != "GET"
+            || params["resourceType"] != "Script" || params["responseStatusCode"] != 200
+            || params.get("responseErrorReason").is_some() || !javascript
+        {
+            return json!({"id":0,"method":"Fetch.continueRequest","params":{"requestId":request}});
+        }
+        // 保留原始来源、脚本类型和内容安全策略，仅移除重写后失效的长度与编码。
+        let kept: Vec<_> = headers.iter().filter(|h| {
+            !matches!(h["name"].as_str().unwrap_or_default().to_ascii_lowercase().as_str(),
+                "content-length" | "content-encoding" | "transfer-encoding")
+        }).collect();
+        json!({"id":0,"method":"Fetch.fulfillRequest","params":{
+            "requestId":request,"responseCode":200,"responseHeaders":kept,"body":self.body
+        }})
+    }
+}
+
 struct Cdp {
     socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     id: u64,
-    module_urls: Vec<String>,
+    registration: Option<Registration>,
 }
 
 impl Cdp {
+    // 重载时事件可能早于 Page.reload 的应答。等待命令和后台监听共用这一条读取路径。
+    async fn receive(&mut self) -> Result<Value> {
+        while let Some(message) = self.socket.next().await {
+            match message? {
+                Message::Text(text) => {
+                    let event: Value = serde_json::from_str(&text)?;
+                    if event["method"] == "Fetch.requestPaused" {
+                        let registration = self.registration.as_ref().context("未准备 Fast 注册脚本")?;
+                        let reply = registration.reply(&event["params"]);
+                        self.socket.send(Message::Text(reply.to_string().into())).await?;
+                    } else if event["id"] == 0 {
+                        ensure!(event.get("error").is_none(), "Fast 注册脚本传输失败");
+                    } else {
+                        return Ok(event);
+                    }
+                }
+                Message::Close(_) => break,
+                _ => self.socket.flush().await?,
+            }
+        }
+        anyhow::bail!("Codex 调试连接已关闭")
+    }
+
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         let id = self.id;
@@ -134,21 +208,13 @@ impl Cdp {
                         .into(),
                 ))
                 .await?;
-            while let Some(message) = self.socket.next().await {
-                if let Message::Text(text) = message? {
-                    let value: Value = serde_json::from_str(&text)?;
-                    if value["method"] == "Debugger.scriptParsed" {
-                        if let Some(url) = value["params"]["url"].as_str().filter(|u| u.starts_with("app://-/assets/")) {
-                            self.module_urls.push(url.to_owned());
-                        }
-                    }
-                    if value["id"] == id {
-                        ensure!(value.get("error").is_none(), "Codex 调试命令失败：{method}");
-                        return Ok(value["result"].clone());
-                    }
+            loop {
+                let value = self.receive().await?;
+                if value["id"] == id {
+                    ensure!(value.get("error").is_none(), "Codex 调试命令失败：{method}");
+                    return Ok(value["result"].clone());
                 }
             }
-            anyhow::bail!("Codex 调试连接已关闭")
         })
         .await
         .context("Fast 解锁超时")?
@@ -263,7 +329,7 @@ async fn install(port: u16) -> Result<Cdp> {
         tokio_tungstenite::connect_async_with_config(&websocket, Some(config), true),
     )
     .await??;
-    let mut cdp = Cdp { socket, id: 0, module_urls: vec![] };
+    let mut cdp = Cdp { socket, id: 0, registration: None };
     cdp.call("Runtime.enable", json!({})).await?;
     cdp.call("Page.enable", json!({})).await?;
     ensure!(
@@ -279,22 +345,24 @@ async fn install(port: u16) -> Result<Cdp> {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     cdp.evaluate(&format!("{SCRIPT}\n{FLAGS}")).await?;
-    cdp.call("Debugger.enable", json!({})).await?;
-    // 新版窗口先显示，Rspack 的 Fast 模块随后才加载。
     let modules_by = tokio::time::Instant::now() + Duration::from_secs(35);
     let prepared = loop {
-        let result = cdp.evaluate(&format!("window.__codexPlusNativeFastUnlock.prepareDocumentModules({{moduleUrls:{}}}).then(r=>({{ok:r.ok,modules:r.ok?r.modules:[],diagnostics:r.diagnostics}}))", serde_json::to_string(&cdp.module_urls)?)).await?;
-        if result["ok"] == true || result["diagnostics"]["reason"] != "incomplete-gates"
-            || tokio::time::Instant::now() >= modules_by { break result; }
+        let result = cdp.evaluate("window.__codexPlusNativeFastUnlock.prepareDocumentModules()").await?;
+        if result["diagnostics"]["reason"] != "incomplete-gates" || tokio::time::Instant::now() >= modules_by {
+            break result;
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        cdp.evaluate("document.readyState").await?;
     };
-    cdp.call("Debugger.disable", json!({})).await?;
     let modules = checked_modules(&prepared)?;
-    let source = format!(
-        "{SCRIPT}\n{FLAGS}\nwindow.__codexPlusNativeFastUnlock.installModules({});",
-        serde_json::to_string(modules)?
-    );
+    let source = if prepared["diagnostics"]["format"] == "rspack" {
+        cdp.registration = Some(Registration::new(modules)?);
+        format!("{SCRIPT}\n{FLAGS}")
+    } else {
+        format!(
+            "{SCRIPT}\n{FLAGS}\nwindow.__codexPlusNativeFastUnlock.installModules({});",
+            serde_json::to_string(modules)?
+        )
+    };
     let registered = cdp
         .call(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -307,6 +375,11 @@ async fn install(port: u16) -> Result<Cdp> {
         .context("Fast 启动脚本未登记")?
         .to_owned();
     let applied: Result<()> = async {
+        if let Some(registration) = &cdp.registration {
+            cdp.call("Fetch.enable", json!({"patterns":[{
+                "urlPattern":registration.url,"resourceType":"Script","requestStage":"Response"
+            }]})).await?;
+        }
         cdp.call("Page.reload", json!({"ignoreCache":true})).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         loop {
@@ -319,6 +392,9 @@ async fn install(port: u16) -> Result<Cdp> {
         }
     }.await;
     if let Err(error) = applied {
+        if cdp.registration.is_some() {
+            let _ = cdp.call("Fetch.disable", json!({})).await;
+        }
         let removed = cdp
             .call(
                 "Page.removeScriptToEvaluateOnNewDocument",
@@ -339,14 +415,7 @@ pub fn install_blocking(port: u16) -> Result<()> {
     // Retain the document hook for reloads; the client discards it when Codex exits.
     std::thread::spawn(move || {
         runtime.block_on(async move {
-            while let Some(Ok(message)) = cdp.socket.next().await {
-                if message.is_close() {
-                    break;
-                }
-                if cdp.socket.flush().await.is_err() {
-                    break;
-                }
-            }
+            while cdp.receive().await.is_ok() {}
         })
     });
     Ok(())
@@ -443,10 +512,47 @@ mod tests {
         assert!(checked_modules(&json!({"ok":true,"modules":[{"url":"https://example.com/assets/a.js","patchedSource":"x"}]})).is_err());
     }
 
+    #[test]
+    fn registration_only_changes_the_selected_local_script() {
+        let url = "app://-/assets/10.abc.js";
+        let module = |url: &str| json!({"url":url,"patchedSource":"custom"});
+        for bad in ["app://-/assets/*.js", "app://-/assets/async/10.abc.js",
+                    "https://example.com/assets/10.abc.js", "app://-/assets/10.abc.js?x=1"] {
+            assert!(Registration::new(&[module(bad)]).is_err());
+        }
+        assert!(Registration::new(&[module(url),module(url)]).is_err());
+        let registration = Registration::new(&[module(url)]).unwrap();
+        let params = json!({
+            "requestId":"one","request":{"method":"GET","url":url},
+            "resourceType":"Script","responseStatusCode":200,
+            "responseHeaders":[
+                {"name":"Content-Type","value":"text/javascript; charset=utf-8"},
+                {"name":"Content-Security-Policy","value":"script-src 'self'"},
+                {"name":"content-length","value":"18"},{"name":"Content-Encoding","value":"br"}
+            ]
+        });
+        let reply = registration.reply(&params);
+        assert_eq!(reply["method"],"Fetch.fulfillRequest");
+        assert_eq!(reply["params"]["body"],"Y3VzdG9t");
+        let headers = reply["params"]["responseHeaders"].as_array().unwrap();
+        assert_eq!(headers.len(),2);
+        assert_eq!(headers[1],params["responseHeaders"][1]);
+        for (path, bad) in [
+            ("/request/url", json!("app://-/assets/11.abc.js")),
+            ("/request/method", json!("POST")), ("/resourceType", json!("Fetch")),
+            ("/responseStatusCode", json!(302)), ("/responseHeaders/0/value",json!("text/html"))
+        ] {
+            let mut changed = params.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            assert_eq!(registration.reply(&changed)["method"], "Fetch.continueRequest");
+        }
+    }
+
     #[tokio::test]
     async fn cdp_applies_only_complete_modules_and_removes_failed_hooks() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for mode in ["patched", "delayed", "unsupported", "failed"] {
+        for mode in ["patched", "delayed", "unsupported", "failed", "rspack", "rspack-failed"] {
+            let rspack = mode.starts_with("rspack");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(async move {
@@ -473,32 +579,38 @@ mod tests {
                             json!("complete")
                         } else if expression.starts_with("window.__codexPlusNativeFastUnlock.prepareDocumentModules(") {
                             preparations += 1;
-                            assert!(expression.contains("app://-/assets/async/1.abc.js"));
+                            assert_eq!(expression,"window.__codexPlusNativeFastUnlock.prepareDocumentModules()");
                             if mode == "delayed" && preparations == 1 {
                                 json!({"ok":false,"modules":[],"diagnostics":{"reason":"incomplete-gates"}})
+                            } else if rspack {
+                                json!({"ok":true,"diagnostics":{"format":"rspack"},"modules":[{"url":"app://-/assets/10.abc.js","patchedSource":"window.__codexPlusNativeFastCompiled=\"v1\";"}]})
                             } else {
                                 json!({"ok":mode != "unsupported","modules":[{"url":"app://-/assets/index-test.js","patchedSource":"window.__codexPlusNativeFastCompiled=\"v1\";"}]})
                             }
                         } else if expression.starts_with("({state:") {
-                            json!({"state":if mode == "delayed" { "patched" } else { mode },"compiled":"v1"})
+                            json!({"state":if mode.ends_with("failed") { "failed" } else { "patched" },"compiled":"v1"})
                         } else { Value::Null }}})
                         }
                         "Page.addScriptToEvaluateOnNewDocument" => {
-                            assert!(
-                                call["params"]["source"]
-                                    .as_str()
-                                    .unwrap()
-                                    .contains("installModules")
-                            );
                             let source = call["params"]["source"].as_str().unwrap();
+                            assert_eq!(source.contains(".installModules(["), !rspack);
                             assert!(source.contains(FLAGS));
                             assert!(!source.contains("__easySwitchLanguagePatched"));
                             json!({"identifier":"hook"})
                         }
                         _ => json!({}),
                     };
-                    if method == "Debugger.enable" {
-                        socket.send(Message::Text(json!({"method":"Debugger.scriptParsed","params":{"url":"app://-/assets/async/1.abc.js"}}).to_string().into())).await.unwrap();
+                    if method == "Fetch.enable" {
+                        assert_eq!(call["params"]["patterns"],json!([{
+                            "urlPattern":"app://-/assets/10.abc.js","resourceType":"Script","requestStage":"Response"
+                        }]));
+                    }
+                    if rspack && method == "Page.reload" && !methods.iter().any(|m|m=="Fetch.disable") {
+                        socket.send(Message::Text(json!({"method":"Fetch.requestPaused","params":{
+                            "requestId":"script","request":{"method":"GET","url":"app://-/assets/10.abc.js"},
+                            "resourceType":"Script","responseStatusCode":200,
+                            "responseHeaders":[{"name":"Content-Type","value":"application/javascript"}]
+                        }}).to_string().into())).await.unwrap();
                     }
                     socket
                         .send(Message::Text(
@@ -510,13 +622,15 @@ mod tests {
                 methods
             });
             let installed = install(port).await;
-            assert_eq!(installed.is_ok(), matches!(mode, "patched" | "delayed"));
+            assert_eq!(installed.is_ok(), matches!(mode, "patched" | "delayed" | "rspack"));
             drop(installed);
             let methods = server.await.unwrap();
             if mode == "unsupported" {
                 assert!(!methods.iter().any(|m| m == "Page.reload"));
             }
-            if mode == "failed" {
+            assert_eq!(methods.iter().any(|m| m=="Fetch.fulfillRequest"), rspack);
+            if mode == "rspack-failed" { assert!(methods.iter().any(|m|m=="Fetch.disable")); }
+            if mode.ends_with("failed") {
                 assert!(
                     methods
                         .iter()

@@ -204,9 +204,7 @@
       kind: gates[0].kind,
       distinct: gates[0].core.distinct,
       replacement: gates[0].core.replacement,
-      repeatedModule: true,
       pattern: [
-        `(?<module>${id})\\(${id},${id},${id}\\)\\{var [^{}]{0,500}\\{\\},\\{${id}:function\\(${id}\\)\\{let [^;{}]{0,500}?`,
         `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=\\(0,${id}\\.${id}\\)\\(\\k<host>\\),`,
         `(?<variable>${id})=(?<gate>\\k<identity>\\?\\.authMethod==="chatgpt"\\|\\|\\k<identity>\\?\\.authMethod==="personalAccessToken"(?:\\|\\|\\k<identity>\\?\\.authMethod==="[A-Za-z]\\w*")*),`,
         `(?<method>${id})=\\k<identity>\\?\\.authMethod\\?\\?null;[^{}]{0,300}\\{authMethod:\\k<method>,hostId:\\k<host>\\}`,
@@ -215,13 +213,6 @@
     },
     {
       kind: gates[1].kind,
-      repeatedModule: true,
-      // Rspack emits both method and property forms of the same module.
-      resolve: (_, source, index) => {
-        const head = source.slice(Math.max(0, index - 400), index);
-        const module = /([\w$]+)(?::\(function)?\(\w+,\w+,\w+\)\{var [^{}]{1,300}\{\},\{\w+:$/.exec(head)?.[1];
-        return { module };
-      },
       pattern: [
         `async function(?: ${id})?\\((?<scope>${id}),(?<host>${id})\\)\\{let (?<auth>${id})=await \\(0,${id}\\.${id}\\)\\(\\k<scope>,\\k<host>\\);`,
         `if\\((?<gate>"chatgpt"!==\\k<auth>&&"personalAccessToken"!==\\k<auth>(?:&&"[A-Za-z]\\w*"!==\\k<auth>)*)\\)return null;`,
@@ -299,14 +290,12 @@
       const { strategy, matches } = gateMatches(source, definition);
       diagnostics.matches[definition.kind] = matches.length;
       diagnostics.strategies[definition.kind] = strategy;
-      // Rspack 会在多个块中重复同一模块；只允许同一模块 ID 的完整副本。
-      if (matches.length !== 1 && !(definition.repeatedModule && matches.length > 1 && matches[0].groups.module
-        && matches.every(item => item.groups.module === matches[0].groups.module))) {
+      if (matches.length !== 1) {
         ambiguous ||= matches.length > 1;
         continue;
       }
       complete++;
-      for (const { match, variant, groups } of matches) {
+      const { match, variant, groups } = matches[0];
       const names = (variant.distinct ?? []).map((name) => groups[name]).filter((name) => name != null);
       if (new Set(names).size !== names.length) return failed("shadowed-bindings");
       const gate = groups.gate;
@@ -318,7 +307,6 @@
       const text = variant.replacement(groups);
       if (/[\r\n]/.test(text)) return failed("unsupported-shape");
       replacements.push({ kind: definition.kind, start, end: start + gate.length, text });
-      }
     }
     if (ambiguous) return failed("ambiguous-gates");
     if (complete !== definitions.length) return failed("incomplete-gates");
@@ -873,6 +861,79 @@
     }
   }
 
+  // Rspack 的分块会重复注册相同模块。按已加载的工厂表匹配一次，
+  // 通过入口的首个静态依赖安装注册回调，后续分块仍由原加载器处理。
+  async function prepareRspack(entries, fetchText, loadRuntime) {
+    const failed = reason => ({ ok: false, modules: [], diagnostics: { reason } });
+    const candidates = [];
+    for (const url of entries) {
+      const source = await fetchText(url);
+      if (source?.includes("as __webpack_require__") && source.includes(".__rspack_esm_ids")
+        && source.includes(".__webpack_modules__") && source.includes(".__rspack_esm_runtime")) {
+        candidates.push({ url, source });
+      }
+    }
+    if (candidates.length !== 1) return failed("unsupported-rspack-runtime");
+    const { url, source } = candidates[0];
+    const writes = [...source.matchAll(new RegExp(`(?<loader>${id})\\.m\\[(?<key>${id})\\]=${id}\\[\\k<key>\\]`, "g"))];
+    if (writes.length !== 1) return failed("unsupported-rspack-register");
+    const loader = writes[0].groups.loader.replace(/\$/g, "\\$");
+    const dep = new RegExp(`import\\*as (?<binding>${id}) from"(?<path>\\./\\d+\\.[a-f0-9]+\\.js)";${loader}\\.C\\(\\k<binding>\\);`).exec(source);
+    if (!dep) return failed("unsupported-rspack-register");
+    const chunkUrl = new URL(dep.groups.path, url).href;
+    const chunk = await fetchText(chunkUrl);
+    if (!chunk?.includes("export const __rspack_esm_ids=") || !chunk.includes("export const __webpack_modules__=")
+      || chunk.includes("__rspack_esm_runtime")) return failed("unsupported-rspack-chunk");
+
+    const table = (await loadRuntime(url)).__webpack_require__?.m;
+    if (!table) return failed("incomplete-gates");
+    const factories = [];
+    for (const [key, fn] of Object.entries(table)) {
+      if (typeof fn !== "function") continue;
+      const text = Function.prototype.toString.call(fn.__codexPlusNativeFastOriginal ?? fn);
+      if (text.includes("readServiceTier") || text.includes("serviceTierAccess:") && text.includes("authMethod")
+        || text.includes("query.setData(") && text.includes("personalAccessToken")) factories.push({ key, text });
+    }
+    if (!factories.length) return failed("incomplete-gates");
+    const result = plan(factories.map(f => f.text).join("\n"), url, rspackGates);
+    if (!result.ok) return { ...result, modules: [] };
+
+    const patched = [];
+    let offset = 0;
+    for (const { key, text } of factories) {
+      const edits = result.replacements.filter(r => r.start >= offset && r.end <= offset + text.length)
+        .map(r => ({ ...r, start: r.start - offset, end: r.end - offset }));
+      offset += text.length + 1;
+      if (!edits.length) continue;
+      if (!new RegExp(`^${id}$`).test(key) || /\bimport\s*[.(]/.test(text)
+        || !(text.startsWith(key + "(") || text.startsWith("function("))) return failed("unsupported-factory");
+      const updated = applyReplacements(text, edits);
+      patched.push(text.startsWith("function(") ? `[${JSON.stringify(key)}]:${updated}` : updated);
+    }
+    const hook = `
+export const __rspack_esm_runtime = loader => {
+  const replacements = {${patched.join(",")}};
+  loader.m = new Proxy(loader.m, {
+    set(target, key, value) {
+      if (Object.hasOwn(replacements, key)) {
+        const factory = replacements[key];
+        factory.__codexPlusNativeFastOriginal = value;
+        value = factory;
+      }
+      return Reflect.set(target, key, value);
+    }
+  });
+  for (const key of Object.keys(replacements)) {
+    if (Object.hasOwn(loader.m, key)) loader.m[key] = loader.m[key];
+  }
+  ${entryModuleSource("", chunkUrl)}
+};`;
+    return {
+      ok: true, modules: [{ url: chunkUrl, patchedSource: chunk + hook }],
+      diagnostics: { ...result.diagnostics, format: "rspack", factories: patched.length },
+    };
+  }
+
   async function prepareDocumentModules(options = {}) {
     const location = options.location ?? root.location;
     const document = options.document ?? root.document;
@@ -881,45 +942,18 @@
     }
     const active = activeRewriters();
     if (!active.length) return { ok: false, modules: [], diagnostics: { reason: "disabled", rewriters: {} } };
-    if ([...(document?.scripts ?? [])].some(script => /\/assets\/\d+\.[a-f0-9]+\.js$/.test(script.src))) {
-      const sources = [];
-      let bytes = 0;
-      // CDP 提供已加载的本地块；不扫描整个安装目录，也不依赖有容量上限的 resource timing 列表。
-      for (const url of [...new Set(options.moduleUrls ?? [])]) {
-        if (!/^app:\/\/-\/assets\/async\/\d+\.[a-f0-9]+\.js$/.test(url)) continue;
-        const source = await (options.fetchText ?? defaultFetchText)(url);
-        if (typeof source !== "string") continue;
-        bytes += source.length;
-        if (bytes > 192 * 1024 * 1024) return { ok: false, modules: [], diagnostics: { reason: "module-size-limit" } };
-        if (source.includes("serviceTierAccess") || source.includes("readServiceTier")
-          || source.includes("query.setData(") && source.includes("authMethod:")) sources.push({ url, source });
-      }
-      if (!sources.length) return { ok: false, modules: [], diagnostics: { reason: "incomplete-gates" } };
-      const combined = sources.map(item => item.source).join("\n");
-      const result = plan(combined, "rspack", rspackGates);
-      if (!result.ok) return { ...result, modules: [] };
-      let offset = 0;
-      const modules = [];
-      for (const item of sources) {
-        const replacements = result.replacements.filter(r => r.start >= offset && r.end <= offset + item.source.length)
-          .map(r => ({ ...r, start: r.start - offset, end: r.end - offset }));
-        offset += item.source.length + 1;
-        if (!replacements.length) continue;
-        const rewritten = rewriteModuleBase(applyReplacements(item.source, replacements), item.url);
-        modules.push({ url: item.url, patchedSource: entryModuleSource(rewritten.source, item.url) });
-      }
-      return { ok: true, modules, diagnostics: result.diagnostics };
-    }
     const entries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
       try {
         const parsed = new URL(src);
         // app:// 是 Electron 注册的标准协议；按协议 + 主机比较，不依赖非特殊协议的 origin 序列化。
         return parsed.protocol === location.protocol && parsed.host === location.host
-          && /^\/assets\/index-[\w-]+\.js$/.test(parsed.pathname);
+          && /^\/assets\/(?:index-[\w-]+|\d+\.[a-f0-9]+)\.js$/.test(parsed.pathname);
       } catch {
         return false;
       }
-    }).slice(0, 4);
+    });
+    const rspack = entries.filter(url => /\/\d+\.[a-f0-9]+\.js$/.test(url));
+    if (rspack.length) return prepareRspack(rspack, options.fetchText ?? defaultFetchText, options.loadRuntime ?? (url => import(url)));
     const discovered = await discoverModules(entries, active, options.fetchText);
     return prepareModules(discovered);
   }

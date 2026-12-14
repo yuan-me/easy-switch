@@ -17,19 +17,22 @@
 - 模型目录中写入 `service_tiers` 的 `priority` 和 `additional_speed_tiers` 的 `fast`；不会把这项能力推断为已经完成真实供应商请求。
 - 仅对生效配置为本地自定义 API 凭据的启动启用注入；官方登录、混入登录和未知配置不进行认证解锁。
 - 启动时分配临时回环调试端口，限定 `127.0.0.1`。只连接单个 `app://-` 页面，校验 WebSocket 地址、模块来源、体积和四个认证门控的完整匹配。
-- 模块源代码通过 Codex++ 的本地模块改写器生成，在新文档加载前使用 import map 预载。不会修改 Codex 安装文件，也不会放宽客户端 CSP。
+- 在使用 Rspack 的客户端中，从已加载的模块表识别界面、请求和两条排队路径。四处判断都能唯一定位时，才在页面重载时改写一个同源的静态注册脚本。相同模块在其他分块里再次注册时会继续使用相同改写。旧版 Vite 客户端沿用 import map。
+- 改写仅对指定的本地脚本响应生效。保留客户端内容安全策略（CSP），不修改 Codex 安装文件，也不拦截模型请求。
 - 不兼容时不部分应用。加载失败会移除启动脚本并尝试恢复原始页面；无法确认时向用户报告失败，不显示成功。
 - 调试端口在 Codex 本次进程运行期间存在，本机其他程序可能访问它。关闭开关并重启 Codex 可取消调试启动。不要把该端口暴露到局域网。
 
 ## 来源与分发
 
-原生改写器基于 [CodexPlusPlus 00a1355](https://github.com/BigPizzaV3/CodexPlusPlus/blob/00a1355850cec86d606cf09331cfbc5c66d6512d/assets/inject/native-fast-unlock.js)，适配后的源码保存在 `crates/core/assets/native-fast-unlock.js`。不在运行时下载或执行远程脚本。
+原生改写器基于 [CodexPlusPlus 00a1355](https://github.com/BigPizzaV3/CodexPlusPlus/blob/00a1355850cec86d606cf09331cfbc5c66d6512d/assets/inject/native-fast-unlock.js)。Rspack 路径参考了 [8d5a88d 的模块注册逻辑](https://github.com/BigPizzaV3/CodexPlusPlus/blob/8d5a88dc1f05a82a47945619ebfa6f64f2dc0c33/assets/inject/native-fast-rspack.js) 和 [同源脚本加载方式](https://github.com/BigPizzaV3/CodexPlusPlus/blob/8d5a88dc1f05a82a47945619ebfa6f64f2dc0c33/crates/codex-plus-core/src/bridge/native_fast.rs)。适配后的代码位于 `crates/core/assets/native-fast-unlock.js` 和 `crates/core/src/native_fast.rs`。不在运行时下载或执行远程脚本。
 
 Easy Switch 1.4.0 采用 AGPL-3.0，发行标签提供对应源码。模块来源、许可证和修改说明见 [第三方说明](../third-party/README.md)。
 
 ## 验证边界
 
-2026-12-14 在 Windows 版 Codex 26.1209.5187.0 的本地文件副本上复现并修复了重复请求模块被判为冲突的问题。改写器识别 8 处界面判断、9 处请求判断和 2 条排队路径。改写后的 18 个模块通过语法检查。不同模块的冲突仍会停止改写。此项检查未操作正在运行的 Codex，也没有向供应商发送请求。
+2026-12-14 在 Windows 11 虚拟机的 Codex 26.1209.5187.0 上复现了 Easy Switch 1.5.0 的加载问题。旧版可以通过离线语法检查，但实际启动时 CSP 拒绝加载 `blob:app` 脚本。界面没有闪电，手动写入 `service_tier = "priority"` 也未使桌面请求携带该值。
+
+改用同源注册后，由 Easy Switch 启动真实客户端，在隔离配置中粘贴 PNG，向虚拟机本地的 Responses 测试服务发送 7 条主请求。6.3 Astra 开启 Fast 后，`low`、`medium`、`high`、`xhigh`、`max` 五档均携带 `priority`，其中 `xhigh` 在刷新后发送。关闭 Fast 后，同为 `xhigh` 的请求未指定优先级。只返回模型名称的 `vendor/future` 也传出了 `priority` 和 `xhigh`。7 条请求的图片字节都与原图一致，界面均显示对应回执。原账号重启后只核对了菜单和配置。未验证真实供应商的识图、加速效果或计费。
 
 2026-11-06 在 Windows 11 虚拟机的 Codex 26.1103.3517.0 中复现并修复了版本兼容问题：新版使用数字命名的 Rspack 异步块，四处 Fast 判断已分散，界面判断还有多个同模块副本。现在从 CDP 获取已加载的本地模块，检查完整调用结构后一起改写；首次启动会有限等待相关模块加载，避免把空模块列表直接判成不兼容。
 

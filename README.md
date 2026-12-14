@@ -4,15 +4,22 @@
 
 在 Windows 上切换 Codex 供应商，管理本地会话和 Token 用量。
 
-[下载 v1.5.0](https://github.com/yuan-me/easy-switch/releases/download/v1.5.0/Easy.Switch_1.5.0_x64-setup.exe) · [更新记录](CHANGELOG.md) · [使用 Fast](docs/NATIVE_FAST.md)
+[下载 v1.5.1](https://github.com/yuan-me/easy-switch/releases/download/v1.5.1/Easy.Switch_1.5.1_x64-setup.exe) · [更新记录](CHANGELOG.md) · [使用 Fast](docs/NATIVE_FAST.md)
 
 ## 安装
 
-1. 下载并运行 `Easy.Switch_1.5.0_x64-setup.exe`。安装到当前 Windows 用户，缺少 WebView2 时会联网下载。
+1. 下载并运行 `Easy.Switch_1.5.1_x64-setup.exe`。安装到当前 Windows 用户，缺少 WebView2 时会联网下载。
 2. 打开“设置”，确认 Codex 数据目录和桌面程序路径。
 3. 添加供应商，填写 API 地址、密钥和模型，然后点击“切换”。切换会正常退出并重新启动 Codex，请先完成正在生成的任务。
 
 支持 Windows x64，日常使用不需要 Rust 或 Node.js。`test-channel` 用于隔离测试，请使用正式发行版。
+
+## 1.5.1 更新
+
+- 修复新版 Codex 中 Fast 闪电消失、已选优先模式但请求没有携带 `priority` 的问题。开启 Fast 后，在 Easy Switch 运行期间刷新页面也能保留该选项。
+- 改用 Codex 自身的模块注册机制加载 Fast 功能，兼容同一模块重复加载。保留客户端内容安全策略，不修改 Codex 安装文件。
+
+升级后，请在 Easy Switch 中确认当前 Responses 供应商已开启“解锁原生Fast”，点击“重新应用”重启 Codex。打开模型菜单，闪电变蓝表示已选中 Fast。请先保存工作，重启会中断正在生成的任务。
 
 ## 1.5.0 更新
 
